@@ -11,6 +11,15 @@
  * Difference from real DirectSound: releasing a stand-in does not destroy the sound
  * buffers created through it. They live until their own owner releases them.
  *
+ * Memory cleanup: LSPDFR never frees its sound buffers either. Once one of them has
+ * been stopped for a while, its sample data is discarded (MEM_RESET). The buffer
+ * stays valid and every call on it still works, but playing it again would be mostly
+ * silent. LSPDFR plays each buffer once. Settings go in LSPDFRAudioFix.ini:
+ *
+ *   [LSPDFRAudioFix]
+ *   CleanupMemory=1          0 turns the cleanup off
+ *   CleanupDelaySeconds=30   how long a sound must have been stopped
+ *
  * Build: ./build.sh
  */
 #define COBJMACROS
@@ -23,12 +32,22 @@
 #include <string.h>
 #include <wchar.h>
 
+/* The buffer settings LSPDFR uses. Only buffers with exactly these are cleaned up. */
+#define LSPDFR_FLAGS (DSBCAPS_GETCURRENTPOSITION2 | DSBCAPS_CTRLPOSITIONNOTIFY | DSBCAPS_CTRLVOLUME)
+#define SWEEP_MS 5000
+#define PAGE_BYTES 4096
+
 typedef HRESULT (WINAPI *get_class_object_fn)(REFCLSID, REFIID, void **);
 
 typedef struct {
     IDirectSound8 iface;
     LONG ref;
 } stand_in;
+
+typedef struct {
+    IDirectSoundBuffer *buffer; /* we hold a reference while it is listed */
+    ULONGLONG stopped_since;    /* 0 while playing, or not yet seen stopped */
+} tracked_buffer;
 
 static const GUID NULL_DEVICE; /* all zeroes: same meaning as no device */
 static HINSTANCE g_self;
@@ -37,6 +56,11 @@ static SRWLOCK g_lock = SRWLOCK_INIT;
 static IDirectSound8 *g_shared; /* never released: lives as long as the game */
 static LONG g_served;
 static FILE *g_log;
+static BOOL g_cleanup;            /* both set before the redirect, then read only */
+static ULONGLONG g_cleanup_delay_ms;
+static SRWLOCK g_buffers_lock = SRWLOCK_INIT;
+static tracked_buffer *g_buffers; /* sounds whose data has not been discarded yet */
+static size_t g_buffer_count, g_buffer_room;
 
 static void log_line(const char *fmt, ...)
 {
@@ -74,6 +98,115 @@ static HRESULT create_real(const GUID *device, IDirectSound8 **out)
     return DS_OK;
 }
 
+static void track_buffer(IDirectSoundBuffer *buffer)
+{
+    AcquireSRWLockExclusive(&g_buffers_lock);
+    if (g_buffer_count == g_buffer_room) {
+        size_t room = g_buffer_room ? g_buffer_room * 2 : 64;
+        tracked_buffer *grown = g_buffers
+                ? HeapReAlloc(GetProcessHeap(), 0, g_buffers, room * sizeof(*grown))
+                : HeapAlloc(GetProcessHeap(), 0, room * sizeof(*grown));
+        if (grown) {
+            g_buffers = grown;
+            g_buffer_room = room;
+        }
+    }
+    if (g_buffer_count < g_buffer_room) {
+        IDirectSoundBuffer_AddRef(buffer);
+        g_buffers[g_buffer_count].buffer = buffer;
+        g_buffers[g_buffer_count].stopped_since = 0;
+        g_buffer_count++;
+    }
+    ReleaseSRWLockExclusive(&g_buffers_lock);
+}
+
+static void untrack_buffer(IDirectSoundBuffer *buffer)
+{
+    size_t i;
+
+    AcquireSRWLockExclusive(&g_buffers_lock);
+    for (i = 0; i < g_buffer_count; i++) {
+        if (g_buffers[i].buffer == buffer) {
+            IDirectSoundBuffer_Release(buffer);
+            g_buffers[i] = g_buffers[--g_buffer_count];
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_buffers_lock);
+}
+
+/*
+ * Tells the system a buffer's sample data is no longer needed. The memory stays
+ * allocated and accessible. Only whole pages inside this buffer's data are touched.
+ * Returns the number of bytes discarded.
+ */
+static SIZE_T discard_samples(IDirectSoundBuffer *buffer)
+{
+    void *data;
+    DWORD size;
+    ULONG_PTR first, end;
+    SIZE_T discarded = 0;
+
+    if (FAILED(IDirectSoundBuffer_Lock(buffer, 0, 0, &data, &size, NULL, NULL, DSBLOCK_ENTIREBUFFER)))
+        return 0;
+    first = ((ULONG_PTR)data + PAGE_BYTES - 1) & ~(ULONG_PTR)(PAGE_BYTES - 1);
+    end = ((ULONG_PTR)data + size) & ~(ULONG_PTR)(PAGE_BYTES - 1);
+    if (end > first && VirtualAlloc((void *)first, end - first, MEM_RESET, PAGE_READWRITE))
+        discarded = end - first;
+    IDirectSoundBuffer_Unlock(buffer, data, size, NULL, 0);
+    return discarded;
+}
+
+/* Every few seconds, discards the data of sounds that have stayed stopped long enough. */
+static DWORD WINAPI sweep(LPVOID unused)
+{
+    unsigned long cleaned = 0;
+    unsigned long long bytes = 0;
+
+    (void)unused;
+    for (;;) {
+        unsigned long before = cleaned, held;
+        ULONGLONG now;
+        size_t i = 0;
+
+        Sleep(SWEEP_MS);
+        now = GetTickCount64();
+        AcquireSRWLockExclusive(&g_buffers_lock);
+        while (i < g_buffer_count) {
+            tracked_buffer *entry = &g_buffers[i];
+            DWORD status = 0;
+
+            if (FAILED(IDirectSoundBuffer_GetStatus(entry->buffer, &status))
+                    || (status & DSBSTATUS_PLAYING)) {
+                entry->stopped_since = 0;
+                i++;
+            } else if (!entry->stopped_since) {
+                entry->stopped_since = now;
+                i++;
+            } else if (now - entry->stopped_since < g_cleanup_delay_ms) {
+                i++;
+            } else {
+                SIZE_T discarded = discard_samples(entry->buffer);
+                if (discarded) {
+                    cleaned++;
+                    bytes += discarded;
+                }
+                /* Done with it: drop our reference and take it off the list. */
+                IDirectSoundBuffer_Release(entry->buffer);
+                *entry = g_buffers[--g_buffer_count];
+            }
+        }
+        held = (unsigned long)g_buffer_count;
+        ReleaseSRWLockExclusive(&g_buffers_lock);
+
+        /* Log the first cleanup, then each time another 25 have been passed. */
+        if (cleaned != before && (!before || cleaned / 25 != before / 25))
+            log_line("Memory cleanup: %lu finished sounds, %lu KB discarded, %lu not yet due",
+                    cleaned, (unsigned long)(bytes / 1024), held);
+    }
+    return 0; /* not reached: runs for as long as the game does */
+}
+
 static HRESULT WINAPI si_QueryInterface(IDirectSound8 *This, REFIID riid, void **out)
 {
     if (!out) return E_POINTER;
@@ -104,7 +237,10 @@ static HRESULT WINAPI si_CreateSoundBuffer(IDirectSound8 *This, LPCDSBUFFERDESC 
 {
     HRESULT hr = IDirectSound8_CreateSoundBuffer(g_shared, desc, buffer, outer);
     (void)This;
-    if (FAILED(hr)) log_line("CreateSoundBuffer failed: %08lx", (unsigned long)hr);
+    if (FAILED(hr))
+        log_line("CreateSoundBuffer failed: %08lx", (unsigned long)hr);
+    else if (g_cleanup && desc && desc->dwFlags == LSPDFR_FLAGS)
+        track_buffer(*buffer);
     return hr;
 }
 
@@ -118,6 +254,8 @@ static HRESULT WINAPI si_DuplicateSoundBuffer(IDirectSound8 *This, LPDIRECTSOUND
         LPDIRECTSOUNDBUFFER *duplicate)
 {
     (void)This;
+    /* A duplicate shares the original's sample data, so that data must be kept. */
+    if (g_cleanup) untrack_buffer(original);
     return IDirectSound8_DuplicateSoundBuffer(g_shared, original, duplicate);
 }
 
@@ -224,17 +362,37 @@ static BOOL redirect(void *target, void *replacement)
     return TRUE;
 }
 
-static void open_log(void)
+/* This module's path with another three-letter extension. */
+static BOOL sibling_path(wchar_t path[MAX_PATH], const wchar_t *extension)
 {
-    wchar_t path[MAX_PATH];
     wchar_t *dot;
     DWORD length = GetModuleFileNameW(g_self, path, MAX_PATH);
 
-    if (!length || length >= MAX_PATH) return;
+    if (!length || length >= MAX_PATH) return FALSE;
     dot = wcsrchr(path, L'.');
-    if (!dot || dot + 4 >= path + MAX_PATH) return;
-    wcscpy(dot, L".log");
-    g_log = _wfopen(path, L"w");
+    if (!dot || dot + 4 >= path + MAX_PATH) return FALSE;
+    wcscpy(dot, extension);
+    return TRUE;
+}
+
+static void open_log(void)
+{
+    wchar_t path[MAX_PATH];
+
+    if (sibling_path(path, L".log")) g_log = _wfopen(path, L"w");
+}
+
+/* A missing .ini file or setting means the default. */
+static void read_settings(void)
+{
+    wchar_t path[MAX_PATH];
+    UINT seconds;
+
+    if (!sibling_path(path, L".ini")) return;
+    g_cleanup = GetPrivateProfileIntW(L"LSPDFRAudioFix", L"CleanupMemory", 1, path) != 0;
+    seconds = GetPrivateProfileIntW(L"LSPDFRAudioFix", L"CleanupDelaySeconds", 30, path);
+    if (seconds < 1 || seconds > 3600) seconds = 30;
+    g_cleanup_delay_ms = (ULONGLONG)seconds * 1000;
 }
 
 static DWORD WINAPI install(LPVOID unused)
@@ -244,6 +402,7 @@ static DWORD WINAPI install(LPVOID unused)
 
     (void)unused;
     open_log();
+    read_settings();
     /* The redirected export points into this module, so it must never unload. */
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
             (LPCWSTR)(void *)fixed_DirectSoundCreate8, &pinned);
@@ -264,6 +423,19 @@ static DWORD WINAPI install(LPVOID unused)
         return 1;
     }
     log_line("Installed: DirectSoundCreate8 now shares one device");
+    if (g_cleanup) {
+        HANDLE thread = CreateThread(NULL, 0, sweep, NULL, 0, NULL);
+        if (thread) {
+            CloseHandle(thread);
+            log_line("Memory cleanup on: %lu seconds after a sound stops",
+                    (unsigned long)(g_cleanup_delay_ms / 1000));
+        } else {
+            g_cleanup = FALSE;
+            log_line("Memory cleanup off: could not start its thread (error %lu)", GetLastError());
+        }
+    } else {
+        log_line("Memory cleanup off");
+    }
     return 0;
 }
 
